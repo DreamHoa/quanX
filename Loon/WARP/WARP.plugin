@@ -1,15 +1,30 @@
 #!name = WARP 端点优选
-#!desc = 定时测试 WARP 端点，把最好的 8 个直接做成节点订阅，不需要 Sub-Store。订阅地址：http://dreamhoa.github.io/warp-loon/nodes
+#!desc = 定时测试 WARP 端点并生成节点订阅。订阅地址 http://loon.warp/nodes
 #!loon_version = 3.2.1(733)
 
 [Argument]
-private_key = input,"",tag=WARP 私钥,desc=必填。你 WARP 节点里的 private-key
-interface_ipv6 = input,"",tag=IPv6 地址,desc=可选。节点里的 interface-ipv6，留空则只用 IPv4
-reserved = input,"",tag=reserved,desc=可选。节点里有就照抄，如 1,2,3
-exclude = input,"",tag=排除的 IP,desc=可选。不想用的 IP 或 IP:端口，逗号分隔（例如家里路由器正在用的 WARP 地址）
-cron = input,"0 */6 * * *",tag=定时,desc=多久测一次，默认每 6 小时
-notify = switch,true,tag=测完通知,desc=关闭后只在失败时通知
+private_key = input,"",tag=私钥,desc=必填，WireGuard 配置里的 PrivateKey
+reserved = input,"",tag=reserved,desc=如 1,2,3 或 PL2v，没有可留空
+ipv6 = input,"",tag=IPv6 地址,desc=interface-ipv6，留空则只用 IPv4
+ports = input,"",tag=测试端口,desc=逗号分隔，如 2408,500,1701,4500。留空测试全部 54 个端口
+ranges = input,"",tag=测试网段,desc=逗号分隔，如 162.159.192.0/24,188.114.98.0/24。留空使用全部 8 个官方网段
+exclude = input,"",tag=排除,desc=不参与测试的 IP 或 IP:端口，逗号分隔
+count = input,"24",tag=每次测试数量,desc=包含上次保留的端点
+rounds = input,"2",tag=测试轮数,desc=每个端点测几次
+keep = input,"8",tag=保留数量,desc=订阅里生成的节点数
+timeout_ms = input,"3000",tag=超时,desc=单次请求超时，单位毫秒
+concurrency = input,"3",tag=并发数,desc=同时测试的端点数
+test_url = input,"https://1.1.1.1/cdn-cgi/trace",tag=测试地址,desc=使用默认地址时会检查是否经过 WARP
+policy = input,"",tag=对比策略,desc=填已有节点或策略组的名字，测速时一起测，结果显示在通知里
+prefix = input,"WARP",tag=节点名前缀
+show_ip = switch,true,tag=节点名显示 IP
+engage = switch,true,tag=附带 engage 节点,desc=额外生成一个使用 engage.cloudflareclient.com 的节点
+mtu = input,"1280",tag=MTU
+keepalive = input,"25",tag=keepalive,desc=单位秒，0 为关闭
+cron = input,"0 */6 * * *",tag=定时,desc=cron 表达式，默认每 6 小时
+notify = switch,true,tag=完成通知,desc=关闭后只在失败时通知
+tap = select,"更新全部订阅","不跳转",tag=点击通知
 
 [Script]
-cron {cron} script-path=https://raw.githubusercontent.com/DreamHoa/quanX/refs/heads/main/Loon/WARP/warp.js, timeout=300, tag=WARP 端点优选, argument=[{private_key},{interface_ipv6},{reserved},{exclude},{notify}], enable=true
-http-request ^http:\/\/dreamhoa\.github\.io\/warp-loon\/nodes script-path=https://raw.githubusercontent.com/DreamHoa/quanX/refs/heads/main/Loon/WARP/warp.js, timeout=10, tag=WARP 节点订阅, argument=[{private_key},{interface_ipv6},{reserved},{exclude}]
+cron {cron} script-path=https://raw.githubusercontent.com/DreamHoa/quanX/refs/heads/main/Loon/WARP/warp.js, timeout=300, tag=WARP 端点测速, argument=[{private_key},{reserved},{ipv6},{ports},{ranges},{exclude},{count},{rounds},{keep},{timeout_ms},{concurrency},{test_url},{policy},{prefix},{show_ip},{engage},{mtu},{keepalive},{notify},{tap}], enable=true
+http-request ^http:\/\/loon\.warp\/nodes script-path=https://raw.githubusercontent.com/DreamHoa/quanX/refs/heads/main/Loon/WARP/warp.js, timeout=10, tag=WARP 节点订阅, argument=[{private_key},{reserved},{ipv6},{ports},{ranges},{exclude},{keep},{prefix},{show_ip},{engage},{mtu},{keepalive}]
