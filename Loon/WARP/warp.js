@@ -1,36 +1,24 @@
-/**
- * WARP 端点优选 for Loon —— 一个脚本两种用途
+/*
+ * WARP 端点优选 for Loon
  *
- * 1) 定时 / 手动运行（cron）：
- *    随机抽一批 WARP 端点 IP:端口（加上次的优选结果），对每个端点临时拼一个 WireGuard 节点，
- *    经它请求 https://1.1.1.1/cdn-cgi/trace。返回 warp=on 才算成功（握手 + 数据都通）。
- *    按成功次数、用时排序，前 8 名存到 Loon 本地（$persistentStore 的 warp_best_endpoints）。
+ * cron 运行：随机抽取 WARP 端点，逐个用临时 WireGuard 节点请求测试地址，
+ *           按成功次数和延迟排序，结果保存在本机。
+ * http-request 运行：拦截 http://loon.warp/nodes，返回节点列表，供 Loon 订阅使用。
  *
- * 2) 节点订阅（http-request）：
- *    Loon 更新订阅 http://<用户名>.github.io/warp-loon/nodes 时，本脚本在手机本地直接返回节点列表：
- *    WARP-01 … WARP-08（优选端点）+ WARP-engage（官方域名，兜底）。请求不会发到网上。
- *    还没有优选结果时，先随机给 8 个端点。
- *
- * 隐私：私钥只来自插件设置（存在你手机的 Loon 里），只用于拼本机的节点描述和本机返回的订阅内容。
- *      脚本不把私钥写进日志、通知或本地存储；除了经测试节点访问 test_url，不访问任何网址。
+ * 私钥只用于在本机生成节点，不写入日志、通知和本地存储。
  */
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const STORE_KEY = 'warp_best_endpoints';
 const FORMAT_KEY = 'warp_scan_node_format';
 
 const WARP_PUBLIC_KEY = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=';
 const INTERFACE_IP = '172.16.0.2';
-const TEST_URL = 'https://1.1.1.1/cdn-cgi/trace';
-const CANDIDATES = 24; // 每次测几个端点（含上次的优选结果）
-const ROUNDS = 2; // 每个端点测几轮
-const KEEP = 8; // 保留前几名 = 订阅里生成几个节点
-const TIMEOUT = 3000; // 单次超时，毫秒
-const CONCURRENCY = 3; // 同时测几个
+const ENGAGE = 'engage.cloudflareclient.com:2408';
 
-const CIDR24 = [
-  '162.159.192', '162.159.193', '162.159.195', '162.159.204',
-  '188.114.96', '188.114.97', '188.114.98', '188.114.99',
+const DEFAULT_RANGES = [
+  '162.159.192.0/24', '162.159.193.0/24', '162.159.195.0/24', '162.159.204.0/24',
+  '188.114.96.0/24', '188.114.97.0/24', '188.114.98.0/24', '188.114.99.0/24',
 ];
 const ALL_PORTS = [
   500, 854, 859, 864, 878, 880, 890, 891, 894, 903,
@@ -40,41 +28,51 @@ const ALL_PORTS = [
   4198, 4233, 4500, 5279, 5956, 7103, 7152, 7156, 7281, 7559,
   8319, 8742, 8854, 8886,
 ];
-const COMMON_PORTS = [2408, 500, 1701, 4500];
 
 const ARG = parseArgs(typeof $argument !== 'undefined' ? $argument : null);
 const CFG = {
   privateKey: str(ARG.private_key),
-  ipv6: str(ARG.interface_ipv6),
   reserved: parseReserved(str(ARG.reserved)),
-  exclude: str(ARG.exclude).split(/[\s,，]+/).filter(Boolean),
-  notifyEvery: ARG.notify === undefined ? true : bool(ARG.notify),
+  ipv6: str(ARG.ipv6),
+  ports: parsePorts(ARG.ports),
+  ranges: parseRanges(ARG.ranges),
+  exclude: list(ARG.exclude),
+  count: int(ARG.count, 24, 1, 200),
+  rounds: int(ARG.rounds, 2, 1, 5),
+  keep: int(ARG.keep, 8, 1, 50),
+  timeout: int(ARG.timeout_ms, 3000, 500, 15000),
+  concurrency: int(ARG.concurrency, 3, 1, 10),
+  testUrl: str(ARG.test_url) || 'https://1.1.1.1/cdn-cgi/trace',
+  policy: str(ARG.policy),
+  prefix: str(ARG.prefix) || 'WARP',
+  showIp: boolArg(ARG.show_ip, true),
+  engage: boolArg(ARG.engage, true),
+  mtu: int(ARG.mtu, 1280, 1000, 1500),
+  keepalive: int(ARG.keepalive, 25, 0, 300),
+  notify: boolArg(ARG.notify, true),
+  tap: str(ARG.tap) || '更新全部订阅',
 };
 const KEY_OK = /^[A-Za-z0-9+/]{42,43}=?$/.test(CFG.privateKey);
 
 if (typeof $request !== 'undefined' && $request) {
-  serveSubscription();
+  serve();
 } else {
   scan()
     .catch((e) => notify('WARP 优选出错', '', errText(e), true))
     .finally(() => $done());
 }
 
-// ================= 节点订阅 =================
+// 订阅
 
-function serveSubscription() {
-  let body;
+function serve() {
+  let body = '';
   if (!KEY_OK) {
-    notify('WARP 优选：还没填私钥', '', '请在插件设置里填写 WARP 私钥后再更新订阅。', true);
-    body = '';
+    notify('WARP 优选', '私钥未填写或格式不对', '在插件设置里填好私钥后再更新订阅', true);
   } else {
-    let eps = readJSON(STORE_KEY, []).filter(isEndpoint);
-    if (!eps.length) eps = randomEndpoints(KEEP, COMMON_PORTS);
-    const lines = eps.slice(0, KEEP).map((ep, i) => {
-      const [ip, port] = ep.split(':');
-      return nodeLine(`WARP-${String(i + 1).padStart(2, '0')} ${ip}-${port}`, ep, 45);
-    });
-    lines.push(nodeLine('WARP-engage', 'engage.cloudflareclient.com:2408', 45));
+    let eps = readJSON(STORE_KEY, []).filter(isEndpoint).filter((ep) => !excluded(ep));
+    if (!eps.length) eps = randomEndpoints(CFG.keep);
+    const lines = eps.slice(0, CFG.keep).map((ep, i) => nodeLine(nodeName(i, ep), ep, CFG.keepalive));
+    if (CFG.engage) lines.push(nodeLine(`${CFG.prefix}-engage`, ENGAGE, CFG.keepalive));
     body = lines.join('\n') + '\n';
   }
   $done({
@@ -86,61 +84,70 @@ function serveSubscription() {
   });
 }
 
-// ================= 测速 =================
+function nodeName(i, ep) {
+  const n = `${CFG.prefix}-${String(i + 1).padStart(2, '0')}`;
+  return CFG.showIp ? `${n} ${ep.replace(':', '-')}` : n;
+}
+
+// 测速
 
 async function scan() {
   if (!KEY_OK) {
-    notify('WARP 优选：还没填私钥', '', '请在插件设置里填写 WARP 私钥。', true);
+    notify('WARP 优选', '私钥未填写或格式不对', '在插件设置里填好私钥后再运行', true);
     return;
   }
   const previous = readJSON(STORE_KEY, []).filter(isEndpoint);
   const cands = buildCandidates(previous);
-  log(`v${VERSION} 候选 ${cands.length} 个，${ROUNDS} 轮，并发 ${CONCURRENCY}`);
+  log(`v${VERSION} 候选 ${cands.length}，轮数 ${CFG.rounds}，并发 ${CFG.concurrency}，超时 ${CFG.timeout}ms`);
+  log(`端口 ${CFG.ports === ALL_PORTS ? '全部' : CFG.ports.join(',')}，网段 ${CFG.ranges.length} 个`);
 
   const stats = {};
-  cands.forEach((ep) => (stats[ep] = { ep, ok: 0, tries: 0, ms: [], colo: '', err: '' }));
+  const reset = () => cands.forEach((ep) => (stats[ep] = { ep, ok: 0, tries: 0, ms: [], colo: '', err: '' }));
 
-  // 第 1 轮顺便确认节点描述写法：先用上次可用的写法，全失败再换另一种
+  // 节点描述有两种写法，先用上次成功的，第一轮全失败再换另一种
   const order = $persistentStore.read(FORMAT_KEY) === 'named' ? ['named', 'plain'] : ['plain', 'named'];
   let fmt = null;
   for (const f of order) {
-    Object.values(stats).forEach((s) => Object.assign(s, { ok: 0, tries: 0, ms: [], colo: '', err: '' }));
+    reset();
     await runRound(cands, f, stats);
     if (Object.values(stats).some((s) => s.ok > 0)) { fmt = f; break; }
   }
   if (!fmt) {
-    const sample = Object.values(stats).map((s) => s.err).find(Boolean) || '无错误信息';
-    notify('WARP 优选：本次全部失败', `测试了 ${cands.length} 个端点`, `保留上次结果。示例错误：${sample.slice(0, 120)}`, true);
+    const sample = Object.values(stats).map((s) => s.err).find(Boolean) || '无';
+    notify('WARP 优选失败', `${cands.length} 个端点全部不通，保留上次结果`, `错误示例：${sample.slice(0, 120)}`, true);
     return;
   }
   $persistentStore.write(fmt, FORMAT_KEY);
-  for (let r = 2; r <= ROUNDS; r++) await runRound(cands, fmt, stats);
+  for (let r = 2; r <= CFG.rounds; r++) await runRound(cands, fmt, stats);
 
   const ranked = Object.values(stats)
     .filter((s) => s.ok > 0)
     .map((s) => Object.assign(s, { med: median(s.ms) }))
     .sort((a, b) => b.ok - a.ok || a.med - b.med);
-  const best = ranked.slice(0, KEEP);
+  const best = ranked.slice(0, CFG.keep);
   $persistentStore.write(JSON.stringify(best.map((s) => s.ep)), STORE_KEY);
-
   ranked.forEach((s) => log(`${s.ep}  ${s.ok}/${s.tries}  ${s.med}ms  ${s.colo}`));
+
+  const lines = best.slice(0, 3).map((s) => `${s.ep}  ${s.ok}/${s.tries}  ${s.med}ms  ${s.colo}`);
+  if (CFG.policy) lines.push(await testPolicy(CFG.policy));
+
   notify(
-    `WARP 优选完成：${ranked.length}/${cands.length} 个可用`,
-    '点这条通知更新订阅，新节点就会生效',
-    best.slice(0, 3).map((s) => `${s.ep}  ${s.ok}/${s.tries}次  ${s.med}ms ${s.colo}`).join('\n'),
-    CFG.notifyEvery,
-    'loon://update?sub=all'
+    'WARP 优选完成',
+    `可用 ${ranked.length}/${cands.length}，已保存 ${best.length} 个`,
+    lines.join('\n'),
+    CFG.notify,
+    CFG.tap === '不跳转' ? '' : 'loon://update?sub=all'
   );
 }
 
 async function runRound(cands, fmt, stats) {
   const queue = cands.slice();
   const workers = [];
-  for (let i = 0; i < CONCURRENCY; i++) {
+  for (let i = 0; i < CFG.concurrency; i++) {
     workers.push((async () => {
       while (queue.length) {
         const ep = queue.shift();
-        const res = await testOne(ep, fmt);
+        const res = await request(nodeLine(fmt === 'named' ? `scan-${ep.replace(/\W/g, '-')}` : '', ep, 0));
         const s = stats[ep];
         s.tries++;
         if (res.ok) {
@@ -156,22 +163,35 @@ async function runRound(cands, fmt, stats) {
   await Promise.all(workers);
 }
 
-function testOne(ep, fmt) {
+// 用同样的方法测一个已有的节点或策略组，结果放进通知做对比
+async function testPolicy(name) {
+  const ms = [];
+  let err = '';
+  for (let i = 0; i < CFG.rounds; i++) {
+    const res = await request(name);
+    if (res.ok) ms.push(res.ms);
+    else err = err || res.err;
+  }
+  log(`对比 ${name}：${ms.length}/${CFG.rounds} ${ms.length ? median(ms) + 'ms' : err}`);
+  return ms.length
+    ? `对比 ${name}  ${ms.length}/${CFG.rounds}  ${median(ms)}ms`
+    : `对比 ${name}  不通（${err.slice(0, 40)}）`;
+}
+
+function request(node) {
   return new Promise((resolve) => {
     const start = Date.now();
     let done = false;
     const finish = (v) => { if (!done) { done = true; resolve(v); } };
-    if (typeof setTimeout === 'function') setTimeout(() => finish({ ok: false, err: 'timeout' }), TIMEOUT + 2000);
-    // 测试节点不保活（keepalive=0），测完不再占着这个端点
-    const desc = nodeLine(fmt === 'named' ? `WARP-SCAN-${ep.replace(/\W/g, '_')}` : '', ep, 0);
+    if (typeof setTimeout === 'function') setTimeout(() => finish({ ok: false, err: 'timeout' }), CFG.timeout + 2000);
     try {
-      $httpClient.get({ url: TEST_URL, timeout: TIMEOUT, node: desc }, (err, resp, data) => {
+      $httpClient.get({ url: CFG.testUrl, timeout: CFG.timeout, node }, (err, resp, data) => {
         const ms = Date.now() - start;
         const status = resp ? Number(resp.status || resp.statusCode) : 0;
         if (err || !(status >= 200 && status < 400)) return finish({ ok: false, err: String(err || `HTTP ${status}`) });
         const body = typeof data === 'string' ? data : '';
-        // warp=off 说明请求没走 WARP（比如 Loon 没认这个节点、走了直连），不算成功
-        if ((/warp=(\w+)/.exec(body) || [])[1] === 'off') return finish({ ok: false, err: 'warp=off：请求没有走 WARP' });
+        // trace 页面返回 warp=off 表示没有经过 WARP
+        if ((/warp=(\w+)/.exec(body) || [])[1] === 'off') return finish({ ok: false, err: 'warp=off' });
         finish({ ok: true, ms, colo: (/colo=([A-Z]+)/.exec(body) || [])[1] || '' });
       });
     } catch (e) {
@@ -180,15 +200,14 @@ function testOne(ep, fmt) {
   });
 }
 
-// ================= 节点与候选 =================
+// 节点与候选
 
-// name 为空时返回不带名字的节点描述
 function nodeLine(name, endpoint, keepalive) {
   const peer = [`public-key="${WARP_PUBLIC_KEY}"`, 'allowed-ips="0.0.0.0/0,::/0"', `endpoint=${endpoint}`];
   if (CFG.reserved) peer.push(`reserved=[${CFG.reserved.join(',')}]`);
   const parts = ['wireguard', `interface-ip=${INTERFACE_IP}`];
   if (CFG.ipv6) parts.push(`interface-ipv6=${CFG.ipv6}`);
-  parts.push(`private-key="${CFG.privateKey}"`, 'mtu=1280', 'dns=1.1.1.1');
+  parts.push(`private-key="${CFG.privateKey}"`, `mtu=${CFG.mtu}`, 'dns=1.1.1.1');
   if (CFG.ipv6) parts.push('dnsv6=2606:4700:4700::1111');
   parts.push(`keepalive=${keepalive}`, `peers=[{${peer.join(',')}}]`, 'udp=true');
   const body = parts.join(',');
@@ -198,27 +217,31 @@ function nodeLine(name, endpoint, keepalive) {
 function buildCandidates(previous) {
   const out = [];
   const add = (ep) => { if (ep && !out.includes(ep) && !excluded(ep)) out.push(ep); };
-  previous.forEach(add); // 上次的结果每次都复测
-  for (let g = 0; out.length < CANDIDATES && g < 5000; g++) {
-    add(`${CIDR24[rand(CIDR24.length)]}.${1 + rand(254)}:${ALL_PORTS[rand(ALL_PORTS.length)]}`);
+  previous.forEach(add);
+  for (let g = 0; out.length < CFG.count && g < 20000; g++) add(randomEndpoint());
+  return out;
+}
+
+function randomEndpoints(n) {
+  const out = [];
+  for (let g = 0; out.length < n && g < 5000; g++) {
+    const ep = randomEndpoint();
+    if (!out.includes(ep) && !excluded(ep)) out.push(ep);
   }
   return out;
 }
 
-function randomEndpoints(n, ports) {
-  const out = [];
-  for (let g = 0; out.length < n && g < 1000; g++) {
-    const ep = `${CIDR24[rand(CIDR24.length)]}.${1 + rand(254)}:${ports[rand(ports.length)]}`;
-    if (!out.includes(ep) && !excluded(ep)) out.push(ep);
-  }
-  return out;
+function randomEndpoint() {
+  const r = CFG.ranges[rand(CFG.ranges.length)];
+  const ip = r.size === 1 ? r.base : r.base + 1 + rand(r.size - 2);
+  return `${intToIp(ip)}:${CFG.ports[rand(CFG.ports.length)]}`;
 }
 
 function excluded(ep) {
   return CFG.exclude.includes(ep) || CFG.exclude.includes(ep.split(':')[0]);
 }
 
-// ================= 工具 =================
+// 参数解析
 
 function parseArgs(a) {
   if (!a) return {};
@@ -230,9 +253,30 @@ function parseArgs(a) {
   });
   return o;
 }
-function str(v) { return v === undefined || v === null ? '' : String(v).trim().replace(/^"|"$/g, ''); }
-function bool(v) { return !['false', '0', 'no', 'off', ''].includes(String(v).trim().toLowerCase()); }
-// reserved 支持 "1,2,3"、"[1,2,3]"、base64（如 "PL2v"）
+
+function parsePorts(v) {
+  const ports = list(v).map(Number).filter((p) => Number.isInteger(p) && p > 0 && p < 65536);
+  return ports.length ? Array.from(new Set(ports)) : ALL_PORTS;
+}
+
+// 支持 162.159.192.0/24、162.159.192（视为 /24）、单个 IP
+function parseRanges(v) {
+  const items = list(v);
+  const out = [];
+  (items.length ? items : DEFAULT_RANGES).forEach((item) => {
+    let [ip, bits] = item.split('/');
+    if (/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) { ip += '.0'; bits = bits || '24'; }
+    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip) || ip.split('.').some((x) => +x > 255)) return log(`忽略无效网段 ${item}`);
+    const b = bits === undefined ? 32 : Number(bits);
+    if (!(b >= 16 && b <= 32)) return log(`忽略网段 ${item}，前缀需在 16 到 32 之间`);
+    const size = Math.pow(2, 32 - b);
+    const base = b >= 31 ? ipToInt(ip) : Math.floor(ipToInt(ip) / size) * size;
+    out.push({ base, size: b >= 31 ? 1 : size });
+  });
+  return out.length ? out : parseRanges('');
+}
+
+// reserved 支持 1,2,3、[1,2,3] 和 base64（如 PL2v）
 function parseReserved(s) {
   if (!s) return null;
   const nums = s.replace(/[\[\]\s]/g, '').split(',').filter(Boolean);
@@ -245,6 +289,21 @@ function parseReserved(s) {
   log('reserved 格式无法识别，已忽略');
   return null;
 }
+
+// 工具
+
+function str(v) { return v === undefined || v === null ? '' : String(v).trim().replace(/^"|"$/g, ''); }
+function list(v) { return str(v).split(/[\s,，;；]+/).filter(Boolean); }
+function int(v, def, min, max) {
+  const n = parseInt(str(v), 10);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
+}
+function boolArg(v, def) {
+  if (v === undefined || v === null || str(v) === '') return def;
+  return !['false', '0', 'no', 'off'].includes(str(v).toLowerCase());
+}
+function ipToInt(ip) { return ip.split('.').reduce((a, x) => a * 256 + Number(x), 0); }
+function intToIp(n) { return [24, 16, 8, 0].map((s) => Math.floor(n / Math.pow(2, s)) % 256).join('.'); }
 function isEndpoint(x) { return typeof x === 'string' && /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(x); }
 function readJSON(key, def) {
   try { const v = $persistentStore.read(key); return v ? JSON.parse(v) : def; } catch (e) { return def; }
@@ -252,8 +311,10 @@ function readJSON(key, def) {
 function median(a) { const s = a.slice().sort((x, y) => x - y); return s.length ? s[Math.floor((s.length - 1) / 2)] : 99999; }
 function rand(n) { return Math.floor(Math.random() * n); }
 function errText(e) { return String(e && e.message ? e.message : e); }
-function log(m) { console.log(`[WARP优选] ${m}`); }
+function log(m) { console.log(`[WARP] ${m}`); }
 function notify(title, sub, body, show, openUrl) {
   log(`${title} | ${sub} | ${body}`);
-  if (show) openUrl ? $notification.post(title, sub, body, openUrl) : $notification.post(title, sub, body);
+  if (!show) return;
+  if (openUrl) $notification.post(title, sub, body, openUrl);
+  else $notification.post(title, sub, body);
 }
