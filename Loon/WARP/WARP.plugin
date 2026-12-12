@@ -1,5 +1,5 @@
 #!name = WARP 端点优选
-#!desc = 定时测试 WARP 端点，把最好的 8 个直接做成节点订阅，不需要 Sub-Store。订阅地址：http://<GitHub用户名>.github.io/warp-loon/nodes
+#!desc = 定时测试 WARP 端点，把最好的 8 个直接做成节点订阅，不需要 Sub-Store。订阅地址：http://dreamhoa.github.io/warp-loon/nodes
 #!loon_version = 3.2.1(733)
 
 [Argument]
@@ -12,4 +12,4 @@ notify = switch,true,tag=测完通知,desc=关闭后只在失败时通知
 
 [Script]
 cron {cron} script-path=https://raw.githubusercontent.com/<GitHub用户名>/warp-loon/main/warp.js, timeout=300, tag=WARP 端点优选, argument=[{private_key},{interface_ipv6},{reserved},{exclude},{notify}], enable=true
-http-request ^http:\/\/<GitHub用户名>\.github\.io\/warp-loon\/nodes script-path=https://raw.githubusercontent.com/<GitHub用户名>/warp-loon/main/warp.js, timeout=10, tag=WARP 节点订阅, argument=[{private_key},{interface_ipv6},{reserved},{exclude}]
+http-request ^http:\/\/dreamhoa\.github\.io\/warp-loon\/nodes script-path=https://raw.githubusercontent.com/dreamhoa/warp-loon/main/warp.js, timeout=10, tag=WARP 节点订阅, argument=[{private_key},{interface_ipv6},{reserved},{exclude}]
