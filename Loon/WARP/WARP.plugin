@@ -11,5 +11,5 @@ cron = input,"0 */6 * * *",tag=定时,desc=多久测一次，默认每 6 小时
 notify = switch,true,tag=测完通知,desc=关闭后只在失败时通知
 
 [Script]
-cron {cron} script-path=https://raw.githubusercontent.com/dreamhoa/warp-loon/main/warp.js, timeout=300, tag=WARP 端点优选, argument=[{private_key},{interface_ipv6},{reserved},{exclude},{notify}], enable=true
-http-request ^http:\/\/dreamhoa\.github\.io\/warp-loon\/nodes script-path=https://raw.githubusercontent.com/dreamhoa/warp-loon/main/warp.js, timeout=10, tag=WARP 节点订阅, argument=[{private_key},{interface_ipv6},{reserved},{exclude}]
+cron {cron} script-path=https://raw.githubusercontent.com/DreamHoa/quanX/refs/heads/main/Loon/WARP/warp.js, timeout=300, tag=WARP 端点优选, argument=[{private_key},{interface_ipv6},{reserved},{exclude},{notify}], enable=true
+http-request ^http:\/\/dreamhoa\.github\.io\/warp-loon\/nodes script-path=https://raw.githubusercontent.com/DreamHoa/quanX/refs/heads/main/Loon/WARP/warp.js, timeout=10, tag=WARP 节点订阅, argument=[{private_key},{interface_ipv6},{reserved},{exclude}]
