@@ -8,18 +8,25 @@
  * 私钥只用于在本机生成节点，不写入日志、通知和本地存储。
  */
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.1';
 const STORE_KEY = 'warp_best_endpoints';
 const FORMAT_KEY = 'warp_scan_node_format';
 
-const WARP_PUBLIC_KEY = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=';
+const DEFAULT_PUBLIC_KEY = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=';
 const INTERFACE_IP = '172.16.0.2';
 const ENGAGE = 'engage.cloudflareclient.com:2408';
+const TEST_URL = 'https://1.1.1.1/cdn-cgi/trace';
+// 插件 [Rule] 把这个域名交给插件策略（PROXY），每次测速顺带测一次作对比
+const POLICY_TEST_URL = 'https://one.one.one.one/cdn-cgi/trace';
+const PREFIX = 'WARP';
+const MTU = 1280;
+const KEEPALIVE = 25;
 
-const DEFAULT_RANGES = [
-  '162.159.192.0/24', '162.159.193.0/24', '162.159.195.0/24', '162.159.204.0/24',
-  '188.114.96.0/24', '188.114.97.0/24', '188.114.98.0/24', '188.114.99.0/24',
-];
+const RANGE_PRESETS = {
+  '162.159': ['162.159.192.0/24', '162.159.193.0/24', '162.159.195.0/24', '162.159.204.0/24'],
+  '188.114': ['188.114.96.0/24', '188.114.97.0/24', '188.114.98.0/24', '188.114.99.0/24'],
+};
+const DEFAULT_RANGES = RANGE_PRESETS['162.159'].concat(RANGE_PRESETS['188.114']);
 const ALL_PORTS = [
   500, 854, 859, 864, 878, 880, 890, 891, 894, 903,
   908, 928, 934, 939, 942, 943, 945, 946, 955, 968,
@@ -32,6 +39,7 @@ const ALL_PORTS = [
 const ARG = parseArgs(typeof $argument !== 'undefined' ? $argument : null);
 const CFG = {
   privateKey: str(ARG.private_key),
+  publicKey: isKey(str(ARG.public_key)) ? str(ARG.public_key) : DEFAULT_PUBLIC_KEY,
   reserved: parseReserved(str(ARG.reserved)),
   ipv6: str(ARG.ipv6),
   ports: parsePorts(ARG.ports),
@@ -42,17 +50,10 @@ const CFG = {
   keep: int(ARG.keep, 8, 1, 50),
   timeout: int(ARG.timeout_ms, 3000, 500, 15000),
   concurrency: int(ARG.concurrency, 3, 1, 10),
-  testUrl: str(ARG.test_url) || 'https://1.1.1.1/cdn-cgi/trace',
-  policy: str(ARG.policy),
-  prefix: str(ARG.prefix) || 'WARP',
-  showIp: boolArg(ARG.show_ip, true),
-  engage: boolArg(ARG.engage, true),
-  mtu: int(ARG.mtu, 1280, 1000, 1500),
-  keepalive: int(ARG.keepalive, 25, 0, 300),
   notify: boolArg(ARG.notify, true),
   tap: str(ARG.tap) || '更新全部订阅',
 };
-const KEY_OK = /^[A-Za-z0-9+/]{42,43}=?$/.test(CFG.privateKey);
+const KEY_OK = isKey(CFG.privateKey);
 
 if (typeof $request !== 'undefined' && $request) {
   serve();
@@ -69,10 +70,10 @@ function serve() {
   if (!KEY_OK) {
     notify('WARP 优选', '私钥未填写或格式不对', '在插件设置里填好私钥后再更新订阅', true);
   } else {
-    let eps = readJSON(STORE_KEY, []).filter(isEndpoint).filter((ep) => !excluded(ep));
-    if (!eps.length) eps = randomEndpoints(CFG.keep);
-    const lines = eps.slice(0, CFG.keep).map((ep, i) => nodeLine(nodeName(i, ep), ep, CFG.keepalive));
-    if (CFG.engage) lines.push(nodeLine(`${CFG.prefix}-engage`, ENGAGE, CFG.keepalive));
+    let saved = readSaved().filter((x) => !excluded(x.ep));
+    if (!saved.length) saved = randomEndpoints(CFG.keep).map((ep) => ({ ep, colo: '' }));
+    const lines = saved.slice(0, CFG.keep).map((x, i) => nodeLine(nodeName(i, x.colo), x.ep, KEEPALIVE));
+    lines.push(nodeLine(`${PREFIX}-engage`, ENGAGE, KEEPALIVE));
     body = lines.join('\n') + '\n';
   }
   $done({
@@ -84,9 +85,17 @@ function serve() {
   });
 }
 
-function nodeName(i, ep) {
-  const n = `${CFG.prefix}-${String(i + 1).padStart(2, '0')}`;
-  return CFG.showIp ? `${n} ${ep.replace(':', '-')}` : n;
+// WARP-01 HKG，地区取自测速时 trace 返回的 colo
+function nodeName(i, colo) {
+  const n = `${PREFIX}-${String(i + 1).padStart(2, '0')}`;
+  return colo ? `${n} ${colo}` : n;
+}
+
+// 兼容旧版只存 "IP:端口" 字符串的结果
+function readSaved() {
+  return readJSON(STORE_KEY, [])
+    .map((x) => (typeof x === 'string' ? { ep: x, colo: '' } : x))
+    .filter((x) => x && isEndpoint(x.ep));
 }
 
 // 测速
@@ -96,7 +105,7 @@ async function scan() {
     notify('WARP 优选', '私钥未填写或格式不对', '在插件设置里填好私钥后再运行', true);
     return;
   }
-  const previous = readJSON(STORE_KEY, []).filter(isEndpoint);
+  const previous = readSaved().map((x) => x.ep);
   const cands = buildCandidates(previous);
   log(`v${VERSION} 候选 ${cands.length}，轮数 ${CFG.rounds}，并发 ${CFG.concurrency}，超时 ${CFG.timeout}ms`);
   log(`端口 ${CFG.ports === ALL_PORTS ? '全部' : CFG.ports.join(',')}，网段 ${CFG.ranges.length} 个`);
@@ -125,11 +134,11 @@ async function scan() {
     .map((s) => Object.assign(s, { med: median(s.ms) }))
     .sort((a, b) => b.ok - a.ok || a.med - b.med);
   const best = ranked.slice(0, CFG.keep);
-  $persistentStore.write(JSON.stringify(best.map((s) => s.ep)), STORE_KEY);
+  $persistentStore.write(JSON.stringify(best.map((s) => ({ ep: s.ep, colo: s.colo }))), STORE_KEY);
   ranked.forEach((s) => log(`${s.ep}  ${s.ok}/${s.tries}  ${s.med}ms  ${s.colo}`));
 
   const lines = best.slice(0, 3).map((s) => `${s.ep}  ${s.ok}/${s.tries}  ${s.med}ms  ${s.colo}`);
-  if (CFG.policy) lines.push(await testPolicy(CFG.policy));
+  lines.push(await testPolicy());
 
   notify(
     'WARP 优选完成',
@@ -163,36 +172,42 @@ async function runRound(cands, fmt, stats) {
   await Promise.all(workers);
 }
 
-// 用同样的方法测一个已有的节点或策略组，结果放进通知做对比
-async function testPolicy(name) {
+// 不指定节点，按规则走插件策略，结果放进通知做对比
+async function testPolicy() {
   const ms = [];
   let err = '';
+  let info = '';
   for (let i = 0; i < CFG.rounds; i++) {
-    const res = await request(name);
-    if (res.ok) ms.push(res.ms);
+    const res = await request(null, POLICY_TEST_URL, false);
+    if (res.ok) { ms.push(res.ms); info = `warp=${res.warp || '?'} ${res.colo}`; }
     else err = err || res.err;
   }
-  log(`对比 ${name}：${ms.length}/${CFG.rounds} ${ms.length ? median(ms) + 'ms' : err}`);
-  return ms.length
-    ? `对比 ${name}  ${ms.length}/${CFG.rounds}  ${median(ms)}ms`
-    : `对比 ${name}  不通（${err.slice(0, 40)}）`;
+  const text = ms.length
+    ? `插件策略  ${ms.length}/${CFG.rounds}  ${median(ms)}ms  ${info}`
+    : `插件策略  不通（${err.slice(0, 40)}）`;
+  log(text);
+  return text;
 }
 
-function request(node) {
+function request(node, url, needWarp) {
+  url = url || TEST_URL;
   return new Promise((resolve) => {
     const start = Date.now();
     let done = false;
     const finish = (v) => { if (!done) { done = true; resolve(v); } };
     if (typeof setTimeout === 'function') setTimeout(() => finish({ ok: false, err: 'timeout' }), CFG.timeout + 2000);
     try {
-      $httpClient.get({ url: CFG.testUrl, timeout: CFG.timeout, node }, (err, resp, data) => {
+      const opts = { url, timeout: CFG.timeout };
+      if (node) opts.node = node;
+      $httpClient.get(opts, (err, resp, data) => {
         const ms = Date.now() - start;
         const status = resp ? Number(resp.status || resp.statusCode) : 0;
         if (err || !(status >= 200 && status < 400)) return finish({ ok: false, err: String(err || `HTTP ${status}`) });
         const body = typeof data === 'string' ? data : '';
+        const warp = (/warp=(\w+)/.exec(body) || [])[1] || '';
         // trace 页面返回 warp=off 表示没有经过 WARP
-        if ((/warp=(\w+)/.exec(body) || [])[1] === 'off') return finish({ ok: false, err: 'warp=off' });
-        finish({ ok: true, ms, colo: (/colo=([A-Z]+)/.exec(body) || [])[1] || '' });
+        if (needWarp !== false && warp === 'off') return finish({ ok: false, err: 'warp=off' });
+        finish({ ok: true, ms, warp, colo: (/colo=([A-Z]+)/.exec(body) || [])[1] || '' });
       });
     } catch (e) {
       finish({ ok: false, err: errText(e) });
@@ -203,11 +218,11 @@ function request(node) {
 // 节点与候选
 
 function nodeLine(name, endpoint, keepalive) {
-  const peer = [`public-key="${WARP_PUBLIC_KEY}"`, 'allowed-ips="0.0.0.0/0,::/0"', `endpoint=${endpoint}`];
+  const peer = [`public-key="${CFG.publicKey}"`, 'allowed-ips="0.0.0.0/0,::/0"', `endpoint=${endpoint}`];
   if (CFG.reserved) peer.push(`reserved=[${CFG.reserved.join(',')}]`);
   const parts = ['wireguard', `interface-ip=${INTERFACE_IP}`];
   if (CFG.ipv6) parts.push(`interface-ipv6=${CFG.ipv6}`);
-  parts.push(`private-key="${CFG.privateKey}"`, `mtu=${CFG.mtu}`, 'dns=1.1.1.1');
+  parts.push(`private-key="${CFG.privateKey}"`, `mtu=${MTU}`, 'dns=1.1.1.1');
   if (CFG.ipv6) parts.push('dnsv6=2606:4700:4700::1111');
   parts.push(`keepalive=${keepalive}`, `peers=[{${peer.join(',')}}]`, 'udp=true');
   const body = parts.join(',');
@@ -255,13 +270,18 @@ function parseArgs(a) {
 }
 
 function parsePorts(v) {
+  const key = str(v);
+  if (!key || key === '全部') return ALL_PORTS;
+  if (key === '常用') return [2408, 500, 1701, 4500];
   const ports = list(v).map(Number).filter((p) => Number.isInteger(p) && p > 0 && p < 65536);
   return ports.length ? Array.from(new Set(ports)) : ALL_PORTS;
 }
 
 // 支持 162.159.192.0/24、162.159.192（视为 /24）、单个 IP
 function parseRanges(v) {
-  const items = list(v);
+  const key = str(v);
+  if (RANGE_PRESETS[key]) return parseRanges(RANGE_PRESETS[key].join(','));
+  const items = key === '全部' ? [] : list(v);
   const out = [];
   (items.length ? items : DEFAULT_RANGES).forEach((item) => {
     let [ip, bits] = item.split('/');
@@ -304,6 +324,7 @@ function boolArg(v, def) {
 }
 function ipToInt(ip) { return ip.split('.').reduce((a, x) => a * 256 + Number(x), 0); }
 function intToIp(n) { return [24, 16, 8, 0].map((s) => Math.floor(n / Math.pow(2, s)) % 256).join('.'); }
+function isKey(k) { return /^[A-Za-z0-9+/]{42,43}=?$/.test(k); }
 function isEndpoint(x) { return typeof x === 'string' && /^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(x); }
 function readJSON(key, def) {
   try { const v = $persistentStore.read(key); return v ? JSON.parse(v) : def; } catch (e) { return def; }
