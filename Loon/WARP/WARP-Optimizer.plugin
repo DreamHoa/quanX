@@ -20,4 +20,4 @@ notify = switch,true,tag=完成后通知
 cron = input,"0 */6 * * *",tag=定时,desc=cron 表达式，默认每 6 小时
 
 [Script]
-cron {cron} script-path=https://<你的托管地址>/warp-scan.js, timeout=300, tag=WARP 端点优选, argument=[{private_key},{interface_ip},{interface_ipv6},{reserved},{public_key},{candidates},{rounds},{keep},{ports},{exclude},{timeout},{concurrency},{test_url},{notify}], enable=true
+cron {cron} script-path=https://raw.githubusercontent.com/DreamHoa/quanX/refs/heads/main/Loon/WARP/warp-scan.js, timeout=300, tag=WARP 端点优选, argument=[{private_key},{interface_ip},{interface_ipv6},{reserved},{public_key},{candidates},{rounds},{keep},{ports},{exclude},{timeout},{concurrency},{test_url},{notify}], enable=true
