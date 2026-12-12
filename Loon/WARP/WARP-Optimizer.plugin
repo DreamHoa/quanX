@@ -1,0 +1,23 @@
+#!name = WARP 端点优选
+#!desc = 定时（也可手动运行）测试 WARP 端点 IP:端口，经临时 WireGuard 节点做真实握手+请求，把最好的几个存起来，供 Sub-Store 脚本 warp-endpoints.js 生成节点。私钥请填单独的测速账号。
+#!loon_version = 3.2.1(733)
+
+[Argument]
+private_key = input,"",tag=测速账号私钥,desc=单独的 WARP 测速账号的私钥（不要用正在用的节点那把）
+interface_ip = input,"172.16.0.2",tag=接口 IPv4,desc=该账号的 interface-ip，WARP 一般是 172.16.0.2
+interface_ipv6 = input,"",tag=接口 IPv6,desc=该账号的 interface-ipv6，可留空
+reserved = input,"",tag=reserved,desc=可留空；支持 1,2,3 或 [1,2,3] 或 base64 写法
+public_key = input,"bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",tag=对端公钥,desc=WARP 官方公钥，一般不用改
+candidates = input,"24",tag=每次测试几个端点,desc=包含上次的优选结果，其余随机抽取，建议 16-40
+rounds = input,"2",tag=每个端点测几轮,desc=握手成功率有随机性，多测几轮更准，1-5
+keep = input,"8",tag=保留前几名,desc=Sub-Store 会按这个列表生成节点
+ports = input,"all",tag=端口,desc=all 表示全部 54 个 WARP 端口；也可只写几个，如 2408,500,1701,4500
+exclude = input,"188.114.99.149",tag=排除,desc=不测的 IP 或 IP:端口，逗号分隔；默认排除路由器 warp_wan 正在用的地址
+timeout = input,"3000",tag=单次超时(毫秒)
+concurrency = input,"3",tag=并发数,desc=同时测几个，建议 2-4
+test_url = input,"https://1.1.1.1/cdn-cgi/trace",tag=测试地址
+notify = switch,true,tag=完成后通知
+cron = input,"0 */6 * * *",tag=定时,desc=cron 表达式，默认每 6 小时
+
+[Script]
+cron {cron} script-path=https://<你的托管地址>/warp-scan.js, timeout=300, tag=WARP 端点优选, argument=[{private_key},{interface_ip},{interface_ipv6},{reserved},{public_key},{candidates},{rounds},{keep},{ports},{exclude},{timeout},{concurrency},{test_url},{notify}], enable=true
